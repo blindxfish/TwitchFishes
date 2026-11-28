@@ -45,7 +45,16 @@
                 <section class="card" aria-labelledby="capture-title">
                     <h2 id="capture-title">OBS capture</h2>
                     <p>Use <strong>Game Capture → Capture specific window</strong> and select <strong>TwitchFishes</strong>.</p>
-                    <p class="key"><span class="swatch" aria-hidden="true"></span> Add a <strong>Chroma Key</strong> filter and choose green.</p>
+                    <fieldset class="plain field" disabled>
+                        <label for="key-color">Background color</label>
+                        <select id="key-color">
+                            <option value="0">Green</option>
+                            <option value="1">Blue</option>
+                            <option value="2">Magenta</option>
+                        </select>
+                    </fieldset>
+                    <p class="key"><span class="swatch" id="key-swatch" aria-hidden="true"></span><span>Add a <strong>Chroma Key</strong> filter and choose <strong id="key-name">green</strong>.</span></p>
+                    <p class="hint">Pick a color your avatar and fish don’t use. Anything close to the background color turns transparent in OBS.</p>
                     <a href="https://obsproject.com/kb/game-capture-source" target="_blank" rel="noopener noreferrer">OBS Game Capture guide</a>
                 </section>
 
@@ -74,7 +83,11 @@
                 </section>
 
                 <section class="card" aria-labelledby="aquarium-title">
-                    <h2 id="aquarium-title">Aquarium actions</h2>
+                    <h2 id="aquarium-title">Aquarium</h2>
+                    <fieldset class="plain field" disabled>
+                        <label for="fish-size">Fish size <output id="fish-size-value" for="fish-size"></output></label>
+                        <input id="fish-size" type="range" min="30" max="150" step="5">
+                    </fieldset>
                     <p>These actions run in the captured aquarium.</p>
                     <div class="actions">
                         <button type="button" data-command="demoFish" disabled>Add demo fish</button>
@@ -82,6 +95,78 @@
                     </div>
                 </section>
             </div>
+
+            <div class="main-column">
+            <section class="card avatar" aria-labelledby="avatar-title">
+                <div class="section-head">
+                    <h2 id="avatar-title">Avatar</h2>
+                    <span class="pill" id="avatar-badge">Offline</span>
+                </div>
+                <p class="status" id="avatar-detail" role="status"></p>
+                <p>Drag the avatar in the aquarium window to move it. Scroll over it to resize.</p>
+                <fieldset class="plain" id="avatar-controls" disabled>
+                    <div class="avatar-columns">
+                        <div class="field-group">
+                            <h3>Placement</h3>
+                            <label class="check"><input id="avatar-visible" type="checkbox"> Show avatar</label>
+                            <label class="check"><input id="avatar-mirror" type="checkbox"> Mirror</label>
+                            <label class="check"><input id="avatar-bounce" type="checkbox"> Hop when I start talking</label>
+                            <label for="avatar-size">Size <output id="avatar-size-value" for="avatar-size"></output></label>
+                            <input id="avatar-size" type="range" min="8" max="100" step="1">
+                            <div class="actions"><button type="button" id="avatar-reset">Reset position and size</button></div>
+                        </div>
+                        <div class="field-group">
+                            <h3>Microphone</h3>
+                            <label for="mic-device">Input</label>
+                            <select id="mic-device"></select>
+                            <p class="status" id="mic-status" role="status"></p>
+                            <div class="meter" id="mic-meter" aria-hidden="true"><span id="mic-level"></span><span id="mic-mark"></span></div>
+                            <label for="mic-threshold">Talking threshold <output id="mic-threshold-value" for="mic-threshold"></output></label>
+                            <input id="mic-threshold" type="range" min="0" max="100" step="1">
+                            <label for="mic-hold">Mouth stays open for <output id="mic-hold-value" for="mic-hold"></output></label>
+                            <input id="mic-hold" type="range" min="0" max="1000" step="25">
+                        </div>
+                    </div>
+
+                    <div class="section-head list-head">
+                        <h3 id="looks-heading">Looks</h3>
+                        <button type="button" id="look-add">Add look</button>
+                    </div>
+                    <p id="looks-empty">Add a look, then give it a mouth-closed image. Talking and blink images are optional.</p>
+                    <div id="look-list" class="look-list"></div>
+
+                    <div id="look-editor" class="look-editor" hidden>
+                        <div class="look-editor-head">
+                            <div class="field">
+                                <label for="look-name">Look name</label>
+                                <input id="look-name" maxlength="32" spellcheck="false">
+                            </div>
+                            <div class="actions">
+                                <button type="button" id="look-use" class="primary">Use this look</button>
+                                <button type="button" id="look-delete">Delete look</button>
+                            </div>
+                        </div>
+                        <p class="hint">Use PNG images with transparent backgrounds, exported at the same size. Drop a file on a slot or choose one.</p>
+                        <p class="status error" id="look-problem" role="alert"></p>
+                        <div id="look-slots" class="slots"></div>
+                    </div>
+                </fieldset>
+            </section>
+
+            <section class="card celebrations" aria-labelledby="celebrations-title">
+                <div class="section-head">
+                    <h2 id="celebrations-title">Celebrations and sounds</h2>
+                    <span class="pill" id="celebration-badge">Offline</span>
+                </div>
+                <p class="status" id="alerts-detail" role="status"></p>
+                <p class="status" id="celebration-now" role="status"></p>
+                <fieldset class="plain" id="celebration-controls" disabled>
+                    <div id="sound-rows" class="sound-rows"></div>
+                    <label class="check"><input id="chat-skip-own" type="checkbox"> No blip for my own messages</label>
+                    <p class="status error" id="sound-problem" role="alert"></p>
+                    <p class="hint">Sounds play from the TwitchFishes window, so OBS puts them on stream when it captures that window’s audio or your desktop audio. Use MP3, OGG, or WAV files up to 25 MB. A celebration lasts as long as its sound, within limits: follows 4–10 s, subs 8–20 s, raids 12–30 s.</p>
+                </fieldset>
+            </section>
 
             <section class="card rewards" aria-labelledby="rewards-title">
                 <div class="section-head">
@@ -130,6 +215,7 @@
                 </div>
                 <p id="latest-redemption" class="latest" role="status">Latest redemption will appear here.</p>
             </section>
+            </div>
         </div>
     </main>
 </body>

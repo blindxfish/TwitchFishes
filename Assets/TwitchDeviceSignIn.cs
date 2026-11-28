@@ -14,7 +14,7 @@ using UnityEngine;
 internal sealed class TwitchDeviceSignIn : IDisposable
 {
     private const string OAuth = "https://id.twitch.tv/oauth2/";
-    private const string Scopes = "chat:read channel:read:redemptions";
+    private const string Scopes = "chat:read channel:read:redemptions moderator:read:followers channel:read:subscriptions";
     private const string DeviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
 
     private static readonly Regex ClientIdPattern = new Regex(@"\A[a-zA-Z0-9]{20,64}\z", RegexOptions.CultureInvariant);

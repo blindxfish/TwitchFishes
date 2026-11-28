@@ -69,9 +69,11 @@ public partial class TwitchChat : MonoBehaviour
         }
 
         manualSettings = settings;
-        rewards = new TwitchRewards(HandleReward);
+        rewards = new TwitchRewards(HandleReward, HandleAlert);
         signIn = new TwitchDeviceSignIn(ConnectSignedInAccount, DisconnectSignedInAccount);
         SetStatus("Offline", loadError ?? "Connect with Twitch to read your channel’s chat.", false, false);
+        StartAppearance();
+        StartCelebrations();
         StartDashboard();
         if (!signIn.OwnsConnection)
             rewards.Restore(settings);
@@ -96,6 +98,7 @@ public partial class TwitchChat : MonoBehaviour
 
         signIn.Update();
         rewards.Update();
+        UpdateAppearance();
         if (Time.unscaledTime >= retryAt)
             StartConnection();
 
@@ -221,6 +224,7 @@ public partial class TwitchChat : MonoBehaviour
 
     private void OnDestroy()
     {
+        FlushOverlay();
         dashboard?.Dispose();
         signIn?.Dispose();
         rewards?.Dispose();
@@ -242,6 +246,7 @@ public partial class TwitchChat : MonoBehaviour
     private void HandleChat(string login, string displayName, string message)
     {
         EnsureViewer(login, displayName);
+        celebrations.ChatBlip(string.Equals(login, settings.channel, StringComparison.OrdinalIgnoreCase));
         string command = message.TrimStart();
         int end = command.IndexOfAny(CommandSeparators);
         if (end >= 0)
@@ -281,6 +286,7 @@ public partial class TwitchChat : MonoBehaviour
             viewer.Fish = Instantiate(fishPrefab);
             Sprite appearance = fishSprites.Length == 0 ? null : fishSprites[Random.Range(0, fishSprites.Length)];
             viewer.Fish.Initialize(this, water, spawnArea, login, displayName, appearance);
+            ApplyFishSize(viewer.Fish);
         }
         else if (viewer.Fish.DisplayName != displayName)
         {

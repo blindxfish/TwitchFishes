@@ -27,7 +27,9 @@ internal sealed class TwitchRewards : IDisposable
 
     private static string SettingsPath => Path.Combine(Application.persistentDataPath, "twitch-rewards.json");
 
+    private const string AlertsOffline = "Connect with Twitch to celebrate follows, subs, and raids.";
     private readonly Action<TwitchRewardAction, string, string> runAction;
+    private readonly Action<ChannelAlert> alertAction;
     private readonly HashSet<string> recent = new HashSet<string>(StringComparer.Ordinal);
     private readonly Queue<string> recentOrder = new Queue<string>();
     private readonly Preferences preferences;
@@ -40,9 +42,10 @@ internal sealed class TwitchRewards : IDisposable
     private bool canRefresh;
     private string saveError;
 
-    public TwitchRewards(Action<TwitchRewardAction, string, string> runAction)
+    public TwitchRewards(Action<TwitchRewardAction, string, string> runAction, Action<ChannelAlert> alertAction)
     {
         this.runAction = runAction;
+        this.alertAction = alertAction;
         try
         {
             preferences = File.Exists(SettingsPath)
@@ -61,6 +64,7 @@ internal sealed class TwitchRewards : IDisposable
     public string Status { get; private set; } = "Connect with Twitch as the broadcaster to load custom rewards.";
     public string Channel { get; private set; }
     public string Latest { get; private set; }
+    public string AlertStatus { get; private set; } = AlertsOffline;
     public bool Listening { get; private set; }
     public bool CanDisconnect => connection != null;
     public bool CanRefresh => canRefresh && connection != null;
@@ -95,6 +99,7 @@ internal sealed class TwitchRewards : IDisposable
 
         connection = new TwitchRewardConnection(token, selectedChannel);
         Status = "Checking the broadcaster token and loading rewards…";
+        AlertStatus = "Connecting follow, sub, and raid alerts…";
     }
 
     public void Disconnect(bool persistManualSettings = true)
@@ -175,6 +180,12 @@ internal sealed class TwitchRewards : IDisposable
                     break;
                 case TwitchRewardConnection.EventType.Redemption:
                     ApplyRedemption(message.Redemption);
+                    break;
+                case TwitchRewardConnection.EventType.AlertStatus:
+                    AlertStatus = message.Detail;
+                    break;
+                case TwitchRewardConnection.EventType.Alert:
+                    alertAction(message.Alert);
                     break;
             }
         }
@@ -273,6 +284,7 @@ internal sealed class TwitchRewards : IDisposable
         connection = null;
         Listening = false;
         canRefresh = false;
+        AlertStatus = AlertsOffline;
     }
 
     public void Dispose() => StopConnection();

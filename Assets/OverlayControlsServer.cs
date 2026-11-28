@@ -11,16 +11,34 @@ internal sealed class OverlayControlsServer : IDisposable
 {
     private const int MaximumBodyBytes = 4096;
     private const string ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; " +
-        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+        "img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-    private sealed class Request
+    internal enum RequestKind
     {
+        State,
+        Action,
+        Level,
+        AvatarImage,
+        AvatarUpload,
+        SoundUpload
+    }
+
+    internal sealed class Request
+    {
+        public readonly RequestKind Kind;
         public readonly string Body;
+        public readonly byte[] Upload;
+        public readonly string Target; // avatar look ID, or sound key
+        public readonly string Name;   // avatar image slot, or original sound file name
         public readonly TaskCompletionSource<Reply> Completed = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Request(string body)
+        public Request(RequestKind kind, string body = null, byte[] upload = null, string target = null, string name = null)
         {
+            Kind = kind;
             Body = body;
+            Upload = upload;
+            Target = target;
+            Name = name;
         }
     }
 
@@ -28,11 +46,20 @@ internal sealed class OverlayControlsServer : IDisposable
     {
         public readonly int Status;
         public readonly string Json;
+        public readonly byte[] Png;
 
         public Reply(int status, string json)
         {
             Status = status;
             Json = json;
+            Png = null;
+        }
+
+        public Reply(byte[] png)
+        {
+            Status = 200;
+            Json = null;
+            Png = png;
         }
     }
 
@@ -83,14 +110,14 @@ internal sealed class OverlayControlsServer : IDisposable
         }
     }
 
-    public void Update(Func<string, Reply> handle)
+    public void Update(Func<Request, Reply> handle)
     {
         for (int i = 0; i < 12 && requests.TryDequeue(out Request request); i++)
         {
             if (request.Completed.Task.IsCompleted)
                 continue;
 
-            request.Completed.TrySetResult(handle(request.Body));
+            request.Completed.TrySetResult(handle(request));
         }
     }
 
@@ -154,12 +181,73 @@ internal sealed class OverlayControlsServer : IDisposable
                         await Write(response, 200, "text/javascript", javascript).ConfigureAwait(false);
                         return;
                     case "/api/state":
-                        if (IsAuthorized(request))
-                            await Dispatch(response, null).ConfigureAwait(false);
-                        else
+                    case "/api/level":
+                    case "/api/avatar-image":
+                        if (!IsAuthorized(request))
                             response.StatusCode = 401;
+                        else if (path == "/api/state")
+                            await Dispatch(response, new Request(RequestKind.State)).ConfigureAwait(false);
+                        else if (path == "/api/level")
+                            await Dispatch(response, new Request(RequestKind.Level)).ConfigureAwait(false);
+                        else
+                            await Dispatch(response, new Request(RequestKind.AvatarImage,
+                                target: request.QueryString["look"], name: request.QueryString["slot"])).ConfigureAwait(false);
                         return;
                 }
+            }
+
+            if (request.HttpMethod == "POST" && path == "/api/sound")
+            {
+                if (!IsAuthorized(request))
+                {
+                    response.StatusCode = 401;
+                    return;
+                }
+
+                if (request.ContentLength64 <= 0 || request.ContentLength64 > SoundLibrary.MaxBytes ||
+                    !string.Equals(request.ContentType?.Split(';')[0].Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+                {
+                    response.StatusCode = 413;
+                    return;
+                }
+
+                byte[] sound = await ReadUpload(request).ConfigureAwait(false);
+                if (sound == null)
+                {
+                    response.StatusCode = 408;
+                    return;
+                }
+
+                await Dispatch(response, new Request(RequestKind.SoundUpload, upload: sound,
+                    target: request.QueryString["key"], name: request.QueryString["name"])).ConfigureAwait(false);
+                return;
+            }
+
+            if (request.HttpMethod == "POST" && path == "/api/avatar-image")
+            {
+                if (!IsAuthorized(request))
+                {
+                    response.StatusCode = 401;
+                    return;
+                }
+
+                if (request.ContentLength64 <= 0 || request.ContentLength64 > AvatarLibrary.MaxImageBytes ||
+                    !string.Equals(request.ContentType?.Split(';')[0].Trim(), "image/png", StringComparison.OrdinalIgnoreCase))
+                {
+                    response.StatusCode = 413;
+                    return;
+                }
+
+                byte[] upload = await ReadUpload(request).ConfigureAwait(false);
+                if (upload == null)
+                {
+                    response.StatusCode = 408;
+                    return;
+                }
+
+                await Dispatch(response, new Request(RequestKind.AvatarUpload, upload: upload,
+                    target: request.QueryString["look"], name: request.QueryString["slot"])).ConfigureAwait(false);
+                return;
             }
 
             if (request.HttpMethod == "POST" && path == "/api/action")
@@ -185,7 +273,7 @@ internal sealed class OverlayControlsServer : IDisposable
                     return;
                 }
 
-                await Dispatch(response, await read.ConfigureAwait(false)).ConfigureAwait(false);
+                await Dispatch(response, new Request(RequestKind.Action, await read.ConfigureAwait(false))).ConfigureAwait(false);
                 return;
             }
 
@@ -214,9 +302,30 @@ internal sealed class OverlayControlsServer : IDisposable
     private bool IsAuthorized(HttpListenerRequest request) =>
         string.Equals(request.Headers["Authorization"], $"Bearer {accessKey}", StringComparison.Ordinal);
 
-    private async Task Dispatch(HttpListenerResponse response, string body)
+    private static async Task<byte[]> ReadUpload(HttpListenerRequest request)
     {
-        var work = new Request(body);
+        var buffer = new byte[(int)request.ContentLength64];
+        using var timeout = new CancellationTokenSource(30000);
+        int read = 0;
+        try
+        {
+            while (read < buffer.Length)
+            {
+                int chunk = await request.InputStream.ReadAsync(buffer, read, buffer.Length - read, timeout.Token).ConfigureAwait(false);
+                if (chunk == 0)
+                    return null;
+                read += chunk;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        return buffer;
+    }
+
+    private async Task Dispatch(HttpListenerResponse response, Request work)
+    {
         requests.Enqueue(work);
         Task<Reply> reply = work.Completed.Task;
         if (await Task.WhenAny(reply, Task.Delay(4000)).ConfigureAwait(false) != reply)
@@ -227,14 +336,19 @@ internal sealed class OverlayControlsServer : IDisposable
         }
 
         Reply result = await reply.ConfigureAwait(false);
-        await Write(response, result.Status, "application/json", result.Json).ConfigureAwait(false);
+        if (result.Png != null)
+            await Write(response, result.Status, "image/png", result.Png).ConfigureAwait(false);
+        else
+            await Write(response, result.Status, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(result.Json)).ConfigureAwait(false);
     }
 
-    private static async Task Write(HttpListenerResponse response, int status, string contentType, string data)
+    private static Task Write(HttpListenerResponse response, int status, string contentType, string data) =>
+        Write(response, status, $"{contentType}; charset=utf-8", Encoding.UTF8.GetBytes(data));
+
+    private static async Task Write(HttpListenerResponse response, int status, string contentType, byte[] bytes)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes(data);
         response.StatusCode = status;
-        response.ContentType = $"{contentType}; charset=utf-8";
+        response.ContentType = contentType;
         response.ContentLength64 = bytes.Length;
         await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
     }

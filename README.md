@@ -10,9 +10,49 @@ TwitchFishes is a Unity aquarium overlay. Viewers get a fish when they chat, and
 
 ## Capture the overlay in OBS
 
-Launch the standalone player and add a **Game Capture** source in OBS. Set the mode to **Capture specific window**, select the **TwitchFishes** aquarium window, and add a green **Chroma Key** filter. The aquarium window contains only the keyed output and on-stream effects. Open the browser dashboard with **F2** whenever you need to adjust chat, rewards, or aquarium actions. [OBS Game Capture guide](https://obsproject.com/kb/game-capture-source)
+Launch the standalone player and add a **Game Capture** source in OBS. Set the mode to **Capture specific window**, select the **TwitchFishes** aquarium window, and add a **Chroma Key** filter in the same color as the aquarium background (green by default). The aquarium window contains only the keyed output and on-stream effects. Open the browser dashboard with **F2** whenever you need to adjust chat, rewards, or aquarium actions. [OBS Game Capture guide](https://obsproject.com/kb/game-capture-source)
 
 The controls run on your own computer and are available while TwitchFishes is open. Demo and reward preview buttons deliberately run their actions in the captured aquarium.
+
+To change the background, choose **Green**, **Blue**, or **Magenta** under **Background color** in the dashboard's **OBS capture** card, then pick the same color in the OBS Chroma Key filter. Anything close to the key color turns transparent, so pick a color your avatar and fish don't use.
+
+## Change the fish size
+
+Drag **Fish size** in the dashboard's **Aquarium** card. It applies to every fish straight away, from 30% to 150% of the original size, and new fish use the setting too. Names keep the same size, so they stay readable.
+
+## Show your avatar
+
+The avatar is a picture of you that switches to its talking image while you speak.
+
+1. In the dashboard's **Avatar** card, choose **Add look**.
+2. Give the look a **Mouth closed** PNG. **Talking**, **Blink**, and **Talking + blink** images are optional. Export every image at the same size with a transparent background. You can drop a PNG on a slot or choose **Choose PNG**.
+3. Choose **Use** to show the look on stream. Switch looks the same way at any time.
+4. Drag the avatar in the aquarium window to move it, and scroll over it to resize it. **Size**, **Mirror**, **Show avatar**, and **Reset position and size** are also in the dashboard.
+5. Under **Microphone**, pick your input. Watch the meter while you're quiet, then set **Talking threshold** just above that level. **Mouth stays open for** keeps the talking image up between words, and **Hop when I start talking** adds a small bounce. A look with a blink image blinks every few seconds.
+
+Windows must allow desktop apps to use the microphone (**Settings → Privacy → Microphone**). Looks and avatar settings are saved in Unity's persistent data folder, in `overlay-settings.json` and the `avatar` folder.
+
+## Celebrate follows, subs, and raids
+
+When you're signed in with **Connect with Twitch**, the aquarium celebrates new followers, subs, resubs, gift subs, and raids:
+
+| Event | Celebration |
+| --- | --- |
+| Follow | A banner, a burst of bubbles, and every fish leaps out of the water. The follower's fish joins the tank. Several follows in a row share one celebration. |
+| Sub, resub, or gift subs | A banner, a disco ball with lasers and light spots, confetti, fish in disco colors, and every fish swimming in a carousel. The subscriber's or gifter's fish joins the tank and leaps. |
+| Raid | A banner, the disco show and confetti, and a school of raider fish dropping in behind a leader named after the raiding channel (up to 30 fish). The raiders swim together for 45 seconds, then pop away. |
+
+Celebrations play one at a time. Every effect is drawn in solid colors that avoid the chroma key color, so nothing turns see-through in OBS.
+
+In the dashboard's **Celebrations and sounds** card you can turn each type on or off and try it with **Test follow**, **Test sub**, **Test gift**, or **Test raid**. Give each type a sound with **Choose sound**, or drop an MP3, OGG, or WAV file (up to 25 MB) on its row. A celebration lasts as long as its sound, within limits: follows 4–10 seconds, subs 8–20 seconds, and raids 12–30 seconds. Longer sounds fade out at the end.
+
+Follow and sub alerts need Twitch permissions added in this version. If you signed in before, choose **Disconnect Twitch**, then **Connect with Twitch** again and approve the new access. Raid alerts work without extra permissions. Manual broadcaster tokens need `moderator:read:followers` and `channel:read:subscriptions` for follows and subs.
+
+## Hear chat
+
+TwitchFishes plays a short blip for each chat message. In **Celebrations and sounds**, turn **Chat blip** on or off, set its volume, replace it with your own sound, or choose **No blip for my own messages**.
+
+All sounds play from the TwitchFishes window. OBS puts them on stream when it captures that window's audio or your desktop audio.
 
 ## Connect with Twitch
 

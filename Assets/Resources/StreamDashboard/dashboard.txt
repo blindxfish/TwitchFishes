@@ -14,6 +14,39 @@ let commandVersion = 0;
 let clearRewardToken = false;
 let previousCatalog = "";
 let initialized = false;
+let holdStatusUntil = 0;
+
+const maxImageBytes = 12 * 1024 * 1024;
+const maxLooks = 24;
+const slotInfo = [
+    { slot: "idle", label: "Mouth closed", hint: "Required" },
+    { slot: "talking", label: "Talking", hint: "Mouth open" },
+    { slot: "blink", label: "Blink", hint: "Eyes closed" },
+    { slot: "talkingBlink", label: "Talking + blink", hint: "Optional" }
+];
+const formats = {
+    "fish-size": value => value + "%",
+    "avatar-size": value => value + "% of window height",
+    "mic-threshold": value => value + "%",
+    "mic-hold": value => value + " ms"
+};
+const maxSoundBytes = 25 * 1024 * 1024;
+const soundInfo = [
+    { key: "follow", label: "Follows", toggle: "follows", tests: [["follow", "Test follow"]] },
+    { key: "sub", label: "Subs and gift subs", toggle: "subs", tests: [["sub", "Test sub"], ["gift", "Test gift"]] },
+    { key: "raid", label: "Raids", toggle: "raids", tests: [["raid", "Test raid"]] },
+    { key: "chat", label: "Chat blip", toggle: "chatBlip", tests: [] }
+];
+const soundRows = new Map();
+const imageCache = new Map();
+const adjustQueue = new Map();
+let adjusting = false;
+let selectedLook = "";
+let knownLooks = null;
+let previousLooks = "";
+let previousDevices = "";
+let uploading = false;
+let levelBusy = false;
 
 function readSessionKey() {
     const key = window.location.hash.slice(1);
@@ -53,6 +86,7 @@ function setButtons() {
     for (const button of document.querySelectorAll("#reward-rows button")) {
         button.disabled = !current || pending || button.dataset.assigned !== "true";
     }
+    for (const group of document.querySelectorAll("fieldset.plain")) group.disabled = !current;
 }
 
 function render(snapshot) {
@@ -93,6 +127,8 @@ function render(snapshot) {
         : "https://dashboard.twitch.tv/viewer-rewards/channel-points/rewards";
 
     renderCatalog(rewards);
+    renderAppearance(snapshot);
+    renderCelebrations(snapshot.celebrations);
     setButtons();
 }
 
@@ -164,17 +200,26 @@ function renderCatalog(rewards) {
     }
 }
 
-async function request(command) {
+async function request(command, upload) {
     if (!sessionKey) throw new Error("Press F2 in the aquarium window to open a new dashboard.");
     const headers = { Authorization: "Bearer " + sessionKey };
     const options = { headers, cache: "no-store" };
-    if (command) {
+    let path = "/api/state";
+    if (upload) {
+        headers["Content-Type"] = upload.type || "image/png";
+        options.method = "POST";
+        options.body = upload.file;
+        path = upload.path;
+    } else if (command) {
         headers["Content-Type"] = "application/json";
         options.method = "POST";
         options.body = JSON.stringify(command);
+        path = "/api/action";
     }
-    const reply = await fetch(command ? "/api/action" : "/api/state", options);
+    const reply = await fetch(path, options);
     if (reply.status === 401) throw new Error("Press F2 in the aquarium window to reconnect this dashboard.");
+    if (reply.status === 422) throw new Error((await reply.json()).error);
+    if (reply.status === 413) throw new Error(upload?.tooLarge || "That file is too large.");
     if (reply.status === 400) throw new Error("That action is unavailable. Refresh the reward list and try again.");
     if (!reply.ok) throw new Error("The aquarium is busy. Try again.");
     return reply.json();
@@ -191,11 +236,16 @@ async function execute(command) {
         setStatus("Aquarium connected");
         if (command.command === "connectChat" && !current.chat.error) element("chat-token").value = "";
     } catch (error) {
-        setStatus(error.message, true);
+        showError(error.message);
     } finally {
         pending = false;
         setButtons();
     }
+}
+
+function showError(message) {
+    setStatus(message, true);
+    holdStatusUntil = Date.now() + 6000;
 }
 
 async function poll() {
@@ -205,7 +255,7 @@ async function poll() {
             const snapshot = await request();
             if (version === commandVersion && !pending) {
                 render(snapshot);
-                setStatus("Aquarium connected");
+                if (Date.now() >= holdStatusUntil) setStatus("Aquarium connected");
             }
         } catch (error) {
             if (version === commandVersion && !pending) {
@@ -248,4 +298,467 @@ rewardForm.addEventListener("submit", event => {
 for (const button of commands) {
     button.addEventListener("click", () => execute({ command: button.dataset.command }));
 }
+
+// Settings changes are sent in order, keeping only the newest value per control so sliders stay smooth.
+async function adjust(command) {
+    adjustQueue.set([command.command, command.lookId || "", command.slot || ""].join("|"), command);
+    if (adjusting) return;
+    adjusting = true;
+    while (adjustQueue.size) {
+        const [key, next] = adjustQueue.entries().next().value;
+        adjustQueue.delete(key);
+        commandVersion++;
+        const problem = problemArea(next.command);
+        try {
+            render(await request(next));
+            if (problem) text(problem, "");
+        } catch (error) {
+            if (problem) text(problem, error.message);
+            showError(error.message);
+        }
+    }
+    adjusting = false;
+}
+
+// Errors appear next to the controls that caused them, as well as in the page status.
+function problemArea(command) {
+    if (command.startsWith("avatar")) return element("look-problem");
+    if (/^(sound|celebrate|chatBlip|testCelebration)/.test(command)) return element("sound-problem");
+    return null;
+}
+
+function setControl(input, value) {
+    if (document.activeElement === input) return;
+    if (input.type === "checkbox") input.checked = value;
+    else if (input.value !== String(value)) input.value = String(value);
+}
+
+function showSliderValue(id) {
+    text(element(id + "-value"), formats[id](element(id).value));
+}
+
+function renderAppearance({ aquarium, avatar }) {
+    setControl(element("fish-size"), Math.round(aquarium.fishScale * 100));
+    setControl(element("key-color"), aquarium.keyColor);
+    text(element("key-name"), aquarium.keyColorName.toLowerCase());
+    element("key-swatch").dataset.color = String(aquarium.keyColor);
+
+    setControl(element("avatar-visible"), avatar.visible);
+    setControl(element("avatar-mirror"), avatar.mirror);
+    setControl(element("avatar-bounce"), avatar.bounce);
+    setControl(element("avatar-size"), Math.round(avatar.height * 100));
+    setControl(element("mic-threshold"), Math.round(avatar.threshold * 100));
+    setControl(element("mic-hold"), Math.round(avatar.hold * 1000));
+    Object.keys(formats).forEach(showSliderValue);
+    text(element("avatar-detail"), avatar.detail || "");
+    text(element("mic-status"), avatar.micStatus || "");
+    renderDevices(avatar);
+    renderLooks(avatar);
+}
+
+function button(label, action) {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.textContent = label;
+    control.addEventListener("click", action);
+    return control;
+}
+
+function buildSoundRows() {
+    for (const info of soundInfo) {
+        const row = document.createElement("div");
+        row.className = "sound-row";
+
+        const toggleLabel = document.createElement("label");
+        toggleLabel.className = "check";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggleLabel.append(toggle, " " + info.label);
+        toggle.addEventListener("change", () => adjust(info.key === "chat"
+            ? { command: "chatBlip", on: toggle.checked }
+            : { command: "celebrate", slot: info.key, on: toggle.checked }));
+
+        const file = document.createElement("div");
+        file.className = "sound-file";
+        const name = document.createElement("strong");
+        const detail = document.createElement("small");
+        file.append(name, detail);
+
+        const picker = document.createElement("input");
+        picker.type = "file";
+        picker.accept = ".mp3,.ogg,.wav,audio/mpeg,audio/ogg,audio/wav";
+        picker.hidden = true;
+        picker.addEventListener("change", () => {
+            if (picker.files[0]) uploadSound(info.key, picker.files[0]);
+            picker.value = "";
+        });
+        const choose = button("Choose sound", () => picker.click());
+        choose.setAttribute("aria-label", "Choose the " + info.label.toLowerCase() + " sound");
+        const remove = button("Remove", () => adjust({ command: "soundClear", slot: info.key }));
+        remove.setAttribute("aria-label", "Remove the " + info.label.toLowerCase() + " sound");
+        const fileActions = document.createElement("div");
+        fileActions.className = "actions";
+        fileActions.append(choose, remove);
+
+        const volumeLabel = document.createElement("label");
+        volumeLabel.className = "sound-volume";
+        volumeLabel.htmlFor = "volume-" + info.key;
+        const output = document.createElement("output");
+        volumeLabel.append("Volume", output);
+        const volume = document.createElement("input");
+        volume.type = "range";
+        volume.id = "volume-" + info.key;
+        volume.min = "0";
+        volume.max = "100";
+        volume.step = "5";
+        volume.addEventListener("input", () => {
+            text(output, volume.value + "%");
+            adjust({ command: "soundVolume", slot: info.key, value: Number(volume.value) / 100 });
+        });
+
+        const play = button(info.key === "chat" ? "Play blip" : "Play", () => adjust({ command: "soundPreview", slot: info.key }));
+        const testActions = document.createElement("div");
+        testActions.className = "actions";
+        testActions.append(play, ...info.tests.map(([slot, label]) => button(label, () => adjust({ command: "testCelebration", slot }))));
+
+        row.addEventListener("dragover", event => {
+            event.preventDefault();
+            row.classList.add("dropping");
+        });
+        row.addEventListener("dragleave", () => row.classList.remove("dropping"));
+        row.addEventListener("drop", event => {
+            event.preventDefault();
+            row.classList.remove("dropping");
+            const dropped = event.dataTransfer.files[0];
+            if (dropped) uploadSound(info.key, dropped);
+        });
+
+        row.append(toggleLabel, file, fileActions, volumeLabel, volume, testActions, picker);
+        element("sound-rows").append(row);
+        soundRows.set(info.key, { info, toggle, name, detail, choose, remove, volume, output, play });
+    }
+}
+
+function renderCelebrations(celebrations) {
+    text(element("alerts-detail"), celebrations.alerts || "");
+    text(element("celebration-now"), celebrations.playing
+        ? "Now playing: " + celebrations.playing + (celebrations.waiting ? " · " + celebrations.waiting + " waiting" : "")
+        : "");
+    text(element("celebration-badge"), celebrations.playing ? "Playing" : "Ready");
+    element("celebration-badge").classList.toggle("live", Boolean(celebrations.playing));
+    setControl(element("chat-skip-own"), celebrations.skipOwn);
+
+    for (const sound of celebrations.sounds || []) {
+        const row = soundRows.get(sound.key);
+        if (!row) continue;
+        const loaded = /^\d+:\d\d$/.test(sound.status || "");
+        setControl(row.toggle, Boolean(celebrations[row.info.toggle]));
+        text(row.name, sound.file || (sound.key === "chat" ? "Built-in blip" : "No sound yet"));
+        text(row.detail, sound.file ? sound.status : sound.key === "chat" ? "Choose a sound to replace it" : "Celebrates without music");
+        text(row.choose, sound.file ? "Replace" : "Choose sound");
+        row.remove.hidden = !sound.file;
+        setControl(row.volume, Math.round(sound.volume * 100));
+        text(row.output, row.volume.value + "%");
+        if (sound.key !== "chat") {
+            text(row.play, sound.previewing ? "Stop" : "Play");
+            row.play.disabled = !loaded;
+        }
+    }
+}
+
+async function uploadSound(key, file) {
+    let problem = "";
+    if (!/\.(mp3|ogg|wav)$/i.test(file.name) && !/^audio\//.test(file.type)) {
+        problem = "Choose an MP3, OGG, or WAV file.";
+    } else if (file.size > maxSoundBytes) {
+        problem = "Choose a sound file up to 25 MB.";
+    } else if (uploading) {
+        problem = "Wait for the current upload to finish.";
+    }
+    if (problem) {
+        text(element("sound-problem"), problem);
+        return;
+    }
+
+    uploading = true;
+    commandVersion++;
+    setStatus("Saving sound…");
+    try {
+        const path = "/api/sound?key=" + encodeURIComponent(key) + "&name=" + encodeURIComponent(file.name);
+        render(await request(null, { path, file, type: "application/octet-stream", tooLarge: "Choose a sound file up to 25 MB." }));
+        text(element("sound-problem"), "");
+        setStatus("Sound saved");
+    } catch (error) {
+        text(element("sound-problem"), error.message);
+        showError(error.message);
+    } finally {
+        uploading = false;
+    }
+}
+
+function renderDevices(avatar) {
+    const select = element("mic-device");
+    const devices = avatar.micDevices || [];
+    const signature = JSON.stringify([devices, avatar.micDevice]);
+    if (signature === previousDevices || document.activeElement === select) return;
+    previousDevices = signature;
+    const options = [new Option("Default microphone", "")];
+    for (const name of devices) options.push(new Option(name, name));
+    if (avatar.micDevice && !devices.includes(avatar.micDevice)) {
+        options.push(new Option(avatar.micDevice + " (disconnected)", avatar.micDevice));
+    }
+    select.replaceChildren(...options);
+    select.value = avatar.micDevice;
+}
+
+function renderLooks(avatar) {
+    const looks = avatar.looks || [];
+    const ids = looks.map(look => look.id);
+    if (knownLooks && ids.length > knownLooks.length) {
+        selectedLook = ids.find(id => !knownLooks.includes(id)) || selectedLook;
+    }
+    knownLooks = ids;
+    if (!ids.includes(selectedLook)) selectedLook = avatar.activeLook || ids[0] || "";
+
+    for (const [key, entry] of imageCache) {
+        if (!ids.includes(key.split("/")[0])) {
+            entry.promise.then(url => url && URL.revokeObjectURL(url));
+            imageCache.delete(key);
+        }
+    }
+
+    element("looks-empty").hidden = looks.length > 0;
+    element("look-add").disabled = looks.length >= maxLooks;
+    text(element("looks-heading"), looks.length ? "Looks (" + looks.length + ")" : "Looks");
+    const signature = JSON.stringify([looks, avatar.activeLook, selectedLook]);
+    if (signature === previousLooks) return;
+    previousLooks = signature;
+
+    const focused = document.activeElement?.dataset.lookId;
+    element("look-list").replaceChildren(...looks.map(look => lookTile(look, look.id === avatar.activeLook)));
+    if (focused) element("look-list").querySelector('[data-look-id="' + focused + '"]')?.focus();
+    renderEditor(looks.find(look => look.id === selectedLook), avatar.activeLook);
+}
+
+function lookTile(look, live) {
+    const tile = document.createElement("div");
+    tile.className = "look-tile";
+    tile.classList.toggle("selected", look.id === selectedLook);
+    tile.classList.toggle("live", live);
+
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "look-pick";
+    pick.dataset.lookId = look.id;
+    pick.setAttribute("aria-pressed", String(look.id === selectedLook));
+    const name = document.createElement("strong");
+    name.textContent = look.name;
+    const info = document.createElement("small");
+    info.textContent = live ? "On stream"
+        : look.images.includes("idle") ? look.images.length + " of 4 images" : "Needs a mouth-closed image";
+    pick.append(thumbnail(look, "idle", "No image"), name, info);
+    pick.addEventListener("click", () => {
+        selectedLook = look.id;
+        previousLooks = "";
+        renderLooks(current.avatar);
+    });
+    tile.append(pick);
+
+    if (!live) {
+        const use = document.createElement("button");
+        use.type = "button";
+        use.textContent = "Use";
+        use.setAttribute("aria-label", "Show " + look.name + " on stream");
+        use.disabled = !look.images.includes("idle");
+        use.addEventListener("click", () => adjust({ command: "avatarUseLook", lookId: look.id }));
+        tile.append(use);
+    }
+    return tile;
+}
+
+function thumbnail(look, slot, emptyText) {
+    const frame = document.createElement("span");
+    frame.className = "thumb";
+    if (look.images.includes(slot)) {
+        const image = document.createElement("img");
+        image.alt = "";
+        frame.append(image);
+        showImage(image, look, slot);
+    } else {
+        frame.textContent = emptyText;
+    }
+    return frame;
+}
+
+function showImage(image, look, slot) {
+    const key = look.id + "/" + slot;
+    let entry = imageCache.get(key);
+    if (!entry || entry.revision !== look.revision) {
+        entry?.promise.then(url => url && URL.revokeObjectURL(url));
+        entry = { revision: look.revision, promise: fetchImage(look.id, slot) };
+        imageCache.set(key, entry);
+    }
+    entry.promise.then(url => { if (url) image.src = url; });
+}
+
+async function fetchImage(lookId, slot) {
+    try {
+        const reply = await fetch("/api/avatar-image?look=" + encodeURIComponent(lookId) + "&slot=" + encodeURIComponent(slot), {
+            headers: { Authorization: "Bearer " + sessionKey },
+            cache: "no-store"
+        });
+        return reply.ok ? URL.createObjectURL(await reply.blob()) : null;
+    } catch {
+        return null;
+    }
+}
+
+function renderEditor(look, activeLook) {
+    element("look-editor").hidden = !look;
+    if (!look) return;
+    setControl(element("look-name"), look.name);
+    element("look-use").hidden = look.id === activeLook;
+    element("look-use").disabled = !look.images.includes("idle");
+    element("look-slots").replaceChildren(...slotInfo.map(info => slotTile(look, info)));
+}
+
+function slotTile(look, info) {
+    const tile = document.createElement("div");
+    tile.className = "slot";
+    const has = look.images.includes(info.slot);
+    const title = document.createElement("strong");
+    title.textContent = info.label;
+    const hint = document.createElement("small");
+    hint.textContent = info.hint;
+
+    const file = document.createElement("input");
+    file.type = "file";
+    file.accept = "image/png,.png";
+    file.hidden = true;
+    file.addEventListener("change", () => {
+        if (file.files[0]) uploadImage(look.id, info.slot, file.files[0]);
+        file.value = "";
+    });
+
+    const choose = document.createElement("button");
+    choose.type = "button";
+    choose.textContent = has ? "Replace" : "Choose PNG";
+    choose.setAttribute("aria-label", (has ? "Replace the " : "Choose the ") + info.label + " image");
+    choose.addEventListener("click", () => file.click());
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    actions.append(choose);
+    if (has) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.setAttribute("aria-label", "Remove the " + info.label + " image");
+        remove.addEventListener("click", () => adjust({ command: "avatarClearImage", lookId: look.id, slot: info.slot }));
+        actions.append(remove);
+    }
+
+    tile.addEventListener("dragover", event => {
+        event.preventDefault();
+        tile.classList.add("dropping");
+    });
+    tile.addEventListener("dragleave", () => tile.classList.remove("dropping"));
+    tile.addEventListener("drop", event => {
+        event.preventDefault();
+        tile.classList.remove("dropping");
+        const dropped = event.dataTransfer.files[0];
+        if (dropped) uploadImage(look.id, info.slot, dropped);
+    });
+
+    tile.append(thumbnail(look, info.slot, "Empty"), title, hint, actions, file);
+    return tile;
+}
+
+async function uploadImage(lookId, slot, file) {
+    let problem = "";
+    if (file.type !== "image/png" && !/\.png$/i.test(file.name)) {
+        problem = "Choose a PNG image. PNG keeps the transparent background around your avatar.";
+    } else if (file.size > maxImageBytes) {
+        problem = "Choose a PNG image up to 12 MB.";
+    } else if (uploading) {
+        problem = "Wait for the current image to finish uploading.";
+    }
+    if (problem) {
+        text(element("look-problem"), problem);
+        return;
+    }
+
+    uploading = true;
+    commandVersion++;
+    setStatus("Saving image…");
+    try {
+        const path = "/api/avatar-image?look=" + encodeURIComponent(lookId) + "&slot=" + encodeURIComponent(slot);
+        render(await request(null, { path, file, tooLarge: "Choose a PNG image up to 12 MB." }));
+        text(element("look-problem"), "");
+        setStatus("Image saved");
+    } catch (error) {
+        text(element("look-problem"), error.message);
+        showError(error.message);
+    } finally {
+        uploading = false;
+    }
+}
+
+async function pollLevel() {
+    if (sessionKey && current && !levelBusy && document.visibilityState === "visible") {
+        levelBusy = true;
+        try {
+            const reply = await fetch("/api/level", { headers: { Authorization: "Bearer " + sessionKey }, cache: "no-store" });
+            if (reply.ok) renderLevel(await reply.json());
+        } catch {
+            // The state poll reports connection problems.
+        }
+        levelBusy = false;
+    }
+    window.setTimeout(pollLevel, 100);
+}
+
+function renderLevel(level) {
+    element("mic-level").style.width = (level.level * 100).toFixed(1) + "%";
+    if (document.activeElement !== element("mic-threshold")) {
+        element("mic-mark").style.left = (level.threshold * 100).toFixed(1) + "%";
+    }
+    element("mic-meter").classList.toggle("talking", level.talking);
+    const avatar = current?.avatar;
+    const shown = avatar?.visible && !avatar.detail;
+    text(element("avatar-badge"), !avatar ? "Offline" : !shown ? "Hidden" : level.talking ? "Talking" : "Quiet");
+    element("avatar-badge").classList.toggle("live", Boolean(shown && level.talking));
+}
+
+for (const [id, command, scale] of [
+    ["fish-size", "setFishSize", 100],
+    ["avatar-size", "avatarSize", 100],
+    ["mic-threshold", "avatarThreshold", 100],
+    ["mic-hold", "avatarHold", 1000]
+]) {
+    element(id).addEventListener("input", () => {
+        showSliderValue(id);
+        if (id === "mic-threshold") element("mic-mark").style.left = element(id).value + "%";
+        adjust({ command, value: Number(element(id).value) / scale });
+    });
+}
+for (const [id, command] of [["avatar-visible", "avatarVisible"], ["avatar-mirror", "avatarMirror"], ["avatar-bounce", "avatarBounce"]]) {
+    element(id).addEventListener("change", () => adjust({ command, on: element(id).checked }));
+}
+element("key-color").addEventListener("change", () => adjust({ command: "setKeyColor", action: Number(element("key-color").value) }));
+element("mic-device").addEventListener("change", () => adjust({ command: "avatarMicDevice", device: element("mic-device").value }));
+element("avatar-reset").addEventListener("click", () => adjust({ command: "avatarResetPosition" }));
+element("look-add").addEventListener("click", () => adjust({ command: "avatarAddLook" }));
+element("look-use").addEventListener("click", () => adjust({ command: "avatarUseLook", lookId: selectedLook }));
+element("look-name").addEventListener("change", () => adjust({ command: "avatarRenameLook", lookId: selectedLook, name: element("look-name").value }));
+element("look-name").addEventListener("keydown", event => {
+    if (event.key === "Enter") element("look-name").blur();
+});
+element("chat-skip-own").addEventListener("change", () => adjust({ command: "chatBlipSkipOwn", on: element("chat-skip-own").checked }));
+buildSoundRows();
+element("look-delete").addEventListener("click", () => {
+    const look = current?.avatar.looks.find(item => item.id === selectedLook);
+    if (look && window.confirm("Delete “" + look.name + "” and its images?")) adjust({ command: "avatarDeleteLook", lookId: look.id });
+});
+
 poll();
+pollLevel();

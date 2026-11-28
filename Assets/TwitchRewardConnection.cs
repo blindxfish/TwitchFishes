@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -31,9 +32,27 @@ internal sealed class TwitchRedemption
     public TwitchRewardDefinition reward = null;
 }
 
+internal sealed class ChannelAlert
+{
+    public enum AlertKind { Follow, Subscribe, GiftSubs, Raid }
+
+    public AlertKind Kind;
+    public string Login = "";
+    public string Name = "";
+    public int Tier = 1;
+    public int Months = 1;
+    public int Count;
+    public bool Anonymous;
+}
+
 internal sealed class TwitchRewardConnection : IDisposable
 {
     private const string RedemptionType = "channel.channel_points_custom_reward_redemption.add";
+    private const string FollowType = "channel.follow";
+    private const string SubscribeType = "channel.subscribe";
+    private const string GiftType = "channel.subscription.gift";
+    private const string ResubType = "channel.subscription.message";
+    private const string RaidType = "channel.raid";
     private const string Helix = "https://api.twitch.tv/helix";
     private static readonly Uri Endpoint = new Uri("wss://eventsub.wss.twitch.tv/ws");
     private static readonly HttpClient Http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
@@ -41,7 +60,7 @@ internal sealed class TwitchRewardConnection : IDisposable
         Timeout = TimeSpan.FromSeconds(12)
     };
 
-    public enum EventType { Catalog, Listening, Retrying, Error, RefreshFailed, Redemption }
+    public enum EventType { Catalog, Listening, Retrying, Error, RefreshFailed, Redemption, Alert, AlertStatus }
 
     public sealed class RewardEvent
     {
@@ -51,6 +70,7 @@ internal sealed class TwitchRewardConnection : IDisposable
         public string Channel;
         public TwitchRewardDefinition[] Catalog;
         public TwitchRedemption Redemption;
+        public ChannelAlert Alert;
     }
 
     [Serializable]
@@ -74,13 +94,45 @@ internal sealed class TwitchRewardConnection : IDisposable
     {
         public Metadata metadata = null;
         public Payload payload = null;
+        [NonSerialized] public string raw;
     }
 
     [Serializable]
     private sealed class Metadata
     {
+        public string message_id = "";
         public string message_type = "";
         public string subscription_type = "";
+    }
+
+    // Follow, sub, gift, resub and raid events share one shape here; JsonUtility skips the fields an event lacks.
+    [Serializable]
+    private sealed class AlertEnvelope
+    {
+        public AlertPayload payload = null;
+    }
+
+    [Serializable]
+    private sealed class AlertPayload
+    {
+        public AlertEvent @event = null;
+    }
+
+    [Serializable]
+    private sealed class AlertEvent
+    {
+        public string user_login = "";
+        public string user_name = "";
+        public string broadcaster_user_id = "";
+        public string to_broadcaster_user_id = "";
+        public string from_broadcaster_user_login = "";
+        public string from_broadcaster_user_name = "";
+        public string tier = "";
+        public bool is_gift = false;
+        public bool is_anonymous = false;
+        public int total = 0;
+        public int cumulative_months = 0;
+        public int viewers = 0;
     }
 
     [Serializable]
@@ -161,13 +213,17 @@ internal sealed class TwitchRewardConnection : IDisposable
             while (!frame.EndOfMessage);
 
             string json = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
-            return JsonUtility.FromJson<Envelope>(json) ?? throw new InvalidDataException("Empty EventSub message.");
+            Envelope envelope = JsonUtility.FromJson<Envelope>(json) ?? throw new InvalidDataException("Empty EventSub message.");
+            envelope.raw = json;
+            return envelope;
         }
 
         public void Dispose() => socket.Dispose();
     }
 
     private readonly ConcurrentQueue<RewardEvent> events = new ConcurrentQueue<RewardEvent>();
+    private readonly HashSet<string> deliveredAlerts = new HashSet<string>(StringComparer.Ordinal);
+    private readonly Queue<string> deliveredOrder = new Queue<string>();
     private readonly CancellationTokenSource stop = new CancellationTokenSource();
     private readonly string token;
     private readonly string expectedChannel;
@@ -219,6 +275,7 @@ internal sealed class TwitchRewardConnection : IDisposable
                 identity = current;
                 session = await OpenSessionAsync(Endpoint, cancellation).ConfigureAwait(false);
                 await SubscribeAsync(current, session.Info.id, cancellation).ConfigureAwait(false);
+                await SubscribeAlertsAsync(current, session.Info.id, cancellation).ConfigureAwait(false);
                 retryDelay = 2;
                 events.Enqueue(new RewardEvent { Type = EventType.Listening, Channel = current.login });
                 DateTime validateAt = NextValidation(current);
@@ -339,6 +396,66 @@ internal sealed class TwitchRewardConnection : IDisposable
             "Twitch refused the redemption subscription. Check the broadcaster token and retry.", cancellation);
     }
 
+    // Alerts are optional: a token without follower or subscription access still runs Channel Points rewards.
+    private async Task SubscribeAlertsAsync(Identity current, string sessionId, CancellationToken cancellation)
+    {
+        string id = Quote(current.user_id);
+        string broadcaster = $"{{\"broadcaster_user_id\":{id}}}";
+        bool follows = await TrySubscribeAsync(current, sessionId, FollowType, "2",
+            $"{{\"broadcaster_user_id\":{id},\"moderator_user_id\":{id}}}", cancellation).ConfigureAwait(false);
+        bool subs = await TrySubscribeAsync(current, sessionId, SubscribeType, "1", broadcaster, cancellation).ConfigureAwait(false);
+        if (subs)
+        {
+            await TrySubscribeAsync(current, sessionId, GiftType, "1", broadcaster, cancellation).ConfigureAwait(false);
+            await TrySubscribeAsync(current, sessionId, ResubType, "1", broadcaster, cancellation).ConfigureAwait(false);
+        }
+        bool raids = await TrySubscribeAsync(current, sessionId, RaidType, "1",
+            $"{{\"to_broadcaster_user_id\":{id}}}", cancellation).ConfigureAwait(false);
+        events.Enqueue(new RewardEvent { Type = EventType.AlertStatus, Detail = DescribeAlerts(follows, subs, raids) });
+    }
+
+    private async Task<bool> TrySubscribeAsync(Identity current, string sessionId, string type, string version, string condition,
+        CancellationToken cancellation)
+    {
+        string body = $"{{\"type\":{Quote(type)},\"version\":{Quote(version)},\"condition\":{condition}," +
+            $"\"transport\":{{\"method\":\"websocket\",\"session_id\":{Quote(sessionId)}}}}}";
+        try
+        {
+            await RequestAsync(HttpMethod.Post, $"{Helix}/eventsub/subscriptions", current.client_id, body,
+                "Twitch refused an alert subscription.", cancellation).ConfigureAwait(false);
+            return true;
+        }
+        catch (AuthorizationError)
+        {
+            return false;
+        }
+    }
+
+    private static string DescribeAlerts(bool follows, bool subs, bool raids)
+    {
+        var active = new List<string>();
+        var missing = new List<string>();
+        (follows ? active : missing).Add("follow");
+        (subs ? active : missing).Add("sub");
+        (raids ? active : missing).Add("raid");
+        if (missing.Count == 0)
+            return "Listening for follows, subs, and raids.";
+
+        string listening = active.Count == 0 ? "" : $"Listening for {JoinWords(active.ConvertAll(word => word + "s"))}. ";
+        string needed = JoinWords(missing);
+        return listening + char.ToUpperInvariant(needed[0]) + needed.Substring(1) +
+            " alerts need more Twitch access: choose Disconnect Twitch, then Connect with Twitch again. " +
+            "Manual tokens need moderator:read:followers and channel:read:subscriptions.";
+    }
+
+    private static string JoinWords(List<string> words) =>
+        words.Count == 1 ? words[0]
+        : words.Count == 2 ? $"{words[0]} and {words[1]}"
+        : $"{string.Join(", ", words.GetRange(0, words.Count - 1))}, and {words[words.Count - 1]}";
+
+    private static string Quote(string value) =>
+        "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+
     private async Task<string> RequestAsync(HttpMethod method, string url, string clientId, string json,
         string errorMessage, CancellationToken cancellation)
     {
@@ -410,6 +527,11 @@ internal sealed class TwitchRewardConnection : IDisposable
     private void ReadNotification(Envelope message, string broadcasterId)
     {
         Metadata metadata = message.metadata;
+        if (metadata != null && metadata.subscription_type != RedemptionType)
+        {
+            ReadAlert(message, broadcasterId);
+            return;
+        }
         if (metadata?.subscription_type != RedemptionType)
             return;
         if (metadata.message_type == "revocation")
@@ -422,4 +544,92 @@ internal sealed class TwitchRewardConnection : IDisposable
             !string.IsNullOrEmpty(redemption.reward?.id) && !string.IsNullOrEmpty(redemption.user_login))
             events.Enqueue(new RewardEvent { Type = EventType.Redemption, Redemption = redemption });
     }
+
+    private void ReadAlert(Envelope message, string broadcasterId)
+    {
+        string type = message.metadata.subscription_type;
+        if (type != FollowType && type != SubscribeType && type != GiftType && type != ResubType && type != RaidType)
+            return;
+        if (message.metadata.message_type == "revocation")
+        {
+            events.Enqueue(new RewardEvent { Type = EventType.AlertStatus, Detail = "Twitch stopped some alerts. Disconnect and connect Twitch again to restore them." });
+            return;
+        }
+        if (message.metadata.message_type != "notification" || !FirstDelivery(message.metadata.message_id))
+            return;
+
+        ChannelAlert alert = ParseAlert(type, message.raw, broadcasterId);
+        if (alert != null)
+            events.Enqueue(new RewardEvent { Type = EventType.Alert, Alert = alert });
+    }
+
+    // Twitch may deliver an event more than once; celebrate each one only once.
+    private bool FirstDelivery(string messageId)
+    {
+        if (string.IsNullOrEmpty(messageId))
+            return true;
+        if (!deliveredAlerts.Add(messageId))
+            return false;
+        deliveredOrder.Enqueue(messageId);
+        if (deliveredOrder.Count > 512)
+            deliveredAlerts.Remove(deliveredOrder.Dequeue());
+        return true;
+    }
+
+    private static ChannelAlert ParseAlert(string type, string json, string broadcasterId)
+    {
+        AlertEvent data;
+        try { data = JsonUtility.FromJson<AlertEnvelope>(json)?.payload?.@event; }
+        catch (ArgumentException) { return null; }
+        if (data == null)
+            return null;
+
+        if (type == RaidType)
+        {
+            if (data.to_broadcaster_user_id != broadcasterId || string.IsNullOrEmpty(data.from_broadcaster_user_login))
+                return null;
+            return new ChannelAlert
+            {
+                Kind = ChannelAlert.AlertKind.Raid,
+                Login = data.from_broadcaster_user_login,
+                Name = NameOf(data.from_broadcaster_user_name, data.from_broadcaster_user_login),
+                Count = Math.Max(0, data.viewers)
+            };
+        }
+
+        if (data.broadcaster_user_id != broadcasterId)
+            return null;
+        string login = data.user_login ?? "";
+        string name = NameOf(data.user_name, login);
+        int tier = data.tier == "3000" ? 3 : data.tier == "2000" ? 2 : 1;
+        switch (type)
+        {
+            case FollowType:
+                return login.Length == 0 ? null : new ChannelAlert { Kind = ChannelAlert.AlertKind.Follow, Login = login, Name = name };
+            case SubscribeType:
+                // Gifted subs arrive once per recipient; the gift event celebrates them together.
+                return data.is_gift || login.Length == 0 ? null
+                    : new ChannelAlert { Kind = ChannelAlert.AlertKind.Subscribe, Login = login, Name = name, Tier = tier };
+            case ResubType:
+                return login.Length == 0 ? null : new ChannelAlert
+                {
+                    Kind = ChannelAlert.AlertKind.Subscribe, Login = login, Name = name, Tier = tier, Months = Math.Max(1, data.cumulative_months)
+                };
+            case GiftType:
+                bool anonymous = data.is_anonymous || login.Length == 0;
+                return new ChannelAlert
+                {
+                    Kind = ChannelAlert.AlertKind.GiftSubs,
+                    Login = anonymous ? "" : login,
+                    Name = anonymous ? "An anonymous gifter" : name,
+                    Anonymous = anonymous,
+                    Tier = tier,
+                    Count = Math.Max(1, data.total)
+                };
+            default:
+                return null;
+        }
+    }
+
+    private static string NameOf(string displayName, string login) => string.IsNullOrWhiteSpace(displayName) ? login : displayName;
 }

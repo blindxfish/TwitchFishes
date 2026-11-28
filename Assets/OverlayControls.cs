@@ -18,6 +18,12 @@ public partial class TwitchChat
         public bool remember = false;
         public string rewardId = "";
         public int action = 0;
+        public float value = float.NaN;
+        public bool on = false;
+        public string lookId = "";
+        public string slot = "";
+        public string name = "";
+        public string device = "";
     }
 
     [Serializable]
@@ -26,6 +32,9 @@ public partial class TwitchChat
         public ChatStatus chat;
         public RewardStatus rewards;
         public SignInStatus signIn;
+        public AquariumStatus aquarium;
+        public AvatarStatus avatar;
+        public CelebrationStatus celebrations;
     }
 
     [Serializable]
@@ -117,16 +126,34 @@ public partial class TwitchChat
             Application.OpenURL(dashboard.DashboardUrl);
     }
 
-    private OverlayControlsServer.Reply HandleDashboardRequest(string body)
+    private OverlayControlsServer.Reply HandleDashboardRequest(OverlayControlsServer.Request incoming)
     {
-        if (body != null)
+        switch (incoming.Kind)
         {
-            DashboardCommand request;
-            try { request = JsonUtility.FromJson<DashboardCommand>(body); }
-            catch (ArgumentException) { return BadDashboardRequest(); }
+            case OverlayControlsServer.RequestKind.Level:
+                return LevelReply();
+            case OverlayControlsServer.RequestKind.AvatarImage:
+                return AvatarImageReply(incoming.Target, incoming.Name);
+            case OverlayControlsServer.RequestKind.AvatarUpload:
+                string uploadProblem = UploadAvatarImage(incoming.Target, incoming.Name, incoming.Upload);
+                if (uploadProblem != null)
+                    return Problem(uploadProblem);
+                break;
+            case OverlayControlsServer.RequestKind.SoundUpload:
+                string soundProblem = UploadSound(incoming.Target, incoming.Name, incoming.Upload);
+                if (soundProblem != null)
+                    return Problem(soundProblem);
+                break;
+            case OverlayControlsServer.RequestKind.Action:
+                DashboardCommand request;
+                try { request = JsonUtility.FromJson<DashboardCommand>(incoming.Body); }
+                catch (ArgumentException) { return BadDashboardRequest(); }
 
-            if (request == null || !ApplyDashboardCommand(request))
-                return BadDashboardRequest();
+                if (request == null || !ApplyDashboardCommand(request, out string problem))
+                    return BadDashboardRequest();
+                if (problem != null)
+                    return Problem(problem);
+                break;
         }
 
         chatStatus.channel = settings.channel;
@@ -136,6 +163,9 @@ public partial class TwitchChat
         var state = new DashboardState
         {
             chat = chatStatus,
+            aquarium = BuildAquariumStatus(),
+            avatar = BuildAvatarStatus(),
+            celebrations = BuildCelebrationStatus(),
             signIn = new SignInStatus
             {
                 clientId = signIn.ClientId,
@@ -175,8 +205,9 @@ public partial class TwitchChat
     private static OverlayControlsServer.Reply BadDashboardRequest() =>
         new OverlayControlsServer.Reply(400, "{\"error\":\"That dashboard action is unavailable.\"}");
 
-    private bool ApplyDashboardCommand(DashboardCommand request)
+    private bool ApplyDashboardCommand(DashboardCommand request, out string problem)
     {
+        problem = null;
         switch (request.command)
         {
             case "beginTwitchSignIn":
@@ -233,7 +264,7 @@ public partial class TwitchChat
                 makeFood();
                 break;
             default:
-                return false;
+                return ApplyAppearanceCommand(request, out problem);
         }
         return true;
     }
